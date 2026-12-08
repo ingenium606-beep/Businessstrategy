@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 PORT = 8127
 HERE = os.path.dirname(os.path.abspath(__file__))
 HTML_FILE = os.path.join(HERE, "Agent1_Agent2_Active_V1.html")
-HIST_DIR = os.path.join(HERE, "p0127_history")
+HIST_DIR = "/tmp/p0127_history" if os.environ.get("VERCEL") else os.path.join(HERE, "p0127_history")
 AED_PER_USD = 3.6725
 G_PER_OZ = 31.1035
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -117,7 +117,7 @@ NEWS_FEEDS = [("Federal Reserve", "https://www.federalreserve.gov/feeds/press_mo
 def now():
     return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
-def fetch(url, timeout=20, accept="*/*"):
+def fetch(url, timeout=12, accept="*/*"):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept,
                                                "Accept-Language": "en-US,en;q=0.9"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -405,7 +405,11 @@ def agent1(term):
     with ThreadPoolExecutor(max_workers=8) as ex:
         done = list(ex.map(lambda j: run_src(*j), jobs))
     pkg["sources"].extend(done)
-    pkg["history"] = save_history(term, pkg) if pkg["item_type"] in ("marketplace", "property") else []
+    try:
+        pkg["history"] = save_history(term, pkg) if pkg["item_type"] in ("marketplace", "property") else []
+    except Exception as e:
+        pkg["history"] = []
+        pkg["notes"].append(f"History not saved ({type(e).__name__}) - listing trend unavailable on this run.")
     ok = sum(1 for x in pkg["sources"] if x["ok"])
     pkg["summary"] = {"sources_total": len(pkg["sources"]), "sources_ok": ok,
                       "sources_failed": len(pkg["sources"]) - ok}
@@ -640,15 +644,26 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(b)))
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(b)
 
     def log_message(self, fmt_, *a):
         sys.stdout.write("[%s] %s\n" % (now(), fmt_ % a))
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
-        if u.path in ("/", "/index.html"):
+        if u.path in ("/", "/index.html", "/api", "/api/") and not os.path.exists(HTML_FILE):
+            self._send(200, json.dumps({"ok": True, "service": "Project-0127 Agents 1+2",
+                                        "endpoints": ["/api/ping", "/api/agent1?q=TERM", "POST /api/agent2"]}))
+        elif u.path in ("/", "/index.html"):
             try:
                 self._send(200, open(HTML_FILE, encoding="utf-8").read(), "text/html")
             except FileNotFoundError:
@@ -657,7 +672,10 @@ class H(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(u.query).get("q", [""])[0].strip()
             if not q:
                 return self._send(400, json.dumps({"error": "Enter a search term"}))
-            self._send(200, json.dumps(agent1(q)))
+            try:
+                self._send(200, json.dumps(agent1(q)))
+            except Exception as e:
+                self._send(500, json.dumps({"error": f"Agent 1 error: {type(e).__name__}: {e}"}))
         elif u.path == "/api/ping":
             self._send(200, json.dumps({"ok": True, "at": now()}))
         else:
@@ -672,7 +690,10 @@ class H(BaseHTTPRequestHandler):
             pkg, req = body["package"], body.get("requirement", "")
         except Exception:
             return self._send(400, json.dumps({"error": "Send Agent 1's package first"}))
-        self._send(200, json.dumps(agent2(pkg, req)))
+        try:
+            self._send(200, json.dumps(agent2(pkg, req)))
+        except Exception as e:
+            self._send(500, json.dumps({"error": f"Agent 2 error: {type(e).__name__}: {e}"}))
 
 def main():
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
