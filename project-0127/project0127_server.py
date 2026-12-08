@@ -15,7 +15,8 @@ Every source is reported as OK or FAILED (cannot be accessed) - nothing is inven
 import json, re, os, sys, csv, io, statistics, threading, webbrowser
 import urllib.request, urllib.parse, urllib.error
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+DUBAI = timezone(timedelta(hours=4))
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from concurrent.futures import ThreadPoolExecutor
 
@@ -115,7 +116,7 @@ NEWS_FEEDS = [("Federal Reserve", "https://www.federalreserve.gov/feeds/press_mo
               ("MarketWatch Bulletins", "https://feeds.content.dowjones.io/public/rss/mw_bulletins")]
 
 def now():
-    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now(DUBAI).strftime("%Y-%m-%d %H:%M") + " Dubai"
 
 def fetch(url, timeout=12, accept="*/*"):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept,
@@ -172,7 +173,13 @@ def g_yahoo_search(term):
     return out or None
 
 def g_fred(series):
-    txt = fetch(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}")
+    key = os.environ.get("FRED_API_KEY", "").strip()
+    if key:
+        j = json.loads(fetch("https://api.stlouisfed.org/fred/series/observations?series_id=" + series
+                             + "&api_key=" + key + "&file_type=json&sort_order=desc&limit=30", accept="application/json"))
+        rows = [{"date": o["date"], "value": float(o["value"])} for o in j.get("observations", []) if o["value"] not in ("", ".")]
+        return {"series": series, "rows": list(reversed(rows))} if rows else None
+    txt = fetch(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series}", timeout=25)
     rows = []
     for r in csv.reader(io.StringIO(txt)):
         if len(r) < 2 or r[1] in ("", ".") or not re.match(r"\d{4}-", r[0]):
@@ -243,7 +250,10 @@ def listing_url(kind, term):
             return f"https://dubai.dubizzle.com/motors/used-cars/?keyword={q}"
         return f"https://dubai.dubizzle.com/classified/{sec}/?keyword={q}"
     if kind == "yallamotor":
-        parts = [p for p in re.findall(r"[a-z0-9]+", term.lower())]
+        generic = {"used", "new", "car", "cars", "uae", "dubai", "for", "sale", "second", "hand", "suv", "suvs"}
+        parts = [p for p in re.findall(r"[a-z0-9]+", term.lower()) if p not in generic]
+        if not parts:
+            return "https://uae.yallamotor.com/used-cars"
         slug = "/".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else "")
         return f"https://uae.yallamotor.com/used-cars/{slug}"
     if kind == "iherb":
@@ -460,181 +470,184 @@ def vote(x, up_th, down_th):
         return 0
     return 1 if x >= up_th else -1 if x <= down_th else 0
 
-def agent2(pkg, requirement):
+def tag_headline(t):
+    t = t.lower()
+    if re.search(r"\b(rise|rises|rising|gain|gains|jump|jumps|surge|surges|rally|rallies|soar|climb|climbs|record high|up \d)", t):
+        return "up"
+    if re.search(r"\b(fall|falls|falling|drop|drops|slump|slumps|plunge|plunges|decline|declines|slide|slides|tumble|sink|down \d|lowest)", t):
+        return "down"
+    return "context"
+
+METALS = ("GC=F", "SI=F", "PL=F", "PA=F")
+
+def agent2(pkg, requirement=None):
     t = pkg.get("item_type")
     srcs = pkg.get("sources", [])
-    get = lambda layer: [s for s in srcs if s["layer"] == layer and s["ok"]]
-    failed = [s for s in srcs if not s["ok"]]
-    res = {"agent": "Agent 2 - Market analysis", "term": pkg.get("term"), "requirement": requirement,
-           "item_type": t, "analysed_at": now(), "cards": [], "signals": [], "flags": []}
+    ok = lambda layer: [s for s in srcs if s["layer"] == layer and s["ok"]]
+    res = {"agent": "Agent 2 - Market analysis", "term": pkg.get("term"), "category": pkg.get("category"),
+           "item_type": t, "ticker": pkg.get("ticker"), "analysed_at": now(),
+           "sa1": None, "sa2": None, "sa3": None, "sa5": None, "sa8": None, "votes": [], "notes": []}
 
-    def card(title, status, lines, src_names, chart=None):
-        res["cards"].append({"title": title, "status": status, "lines": lines, "sources": src_names,
-                             "chart": chart})
+    def vote_add(name, v, why):
+        res["votes"].append({"name": name, "vote": v, "why": why})
 
-    def sig(name, v, why):
-        res["signals"].append({"name": name, "vote": v, "why": why})
-
-    main = next((s for s in get("Selling price") if s["data"] and "rows" in s["data"]), None)
-    # ---------------- exchange / stock / crypto
-    if t in ("exchange", "stock", "crypto") and main:
-        d = main["data"]; a = series_analysis(d["rows"], d.get("currency"))
-        cur = a["currency"] or ""
-        L = [f"Last close {a['last_date']}: {fmt(a['last_close'])} {cur}"]
-        if a.get("last_close_aed"):
-            L.append(f"= AED {fmt(a['last_close_aed'])}"
-                     + (f"  ·  AED {fmt(a['last_close_aed'] / G_PER_OZ)} per gram" if d['ticker'] in ('GC=F', 'SI=F', 'PL=F', 'PA=F') else ""))
-        L.append(f"Day {fmt(a['day_change_pct'])}%  ·  Week {fmt(a['week_change_pct'])}%  ·  Month {fmt(a['month_change_pct'])}%")
-        r = a["range30"]
-        L.append(f"30-day range {fmt(r['low'])} – {fmt(r['high'])}  ·  now at {fmt(r['position_pct'], 0)}% of range")
-        L.append(f"Normal daily move: ±{fmt(a['normal_daily_move_pct'])}%")
-        card("Price & trading status", "ok", L, [main["name"]], a["chart"])
-        sig("5-day trend", vote(a["week_change_pct"], 1, -1), f"Week change {fmt(a['week_change_pct'])}%")
-        # interest + liquidity
-        if a["volume_broken"]:
-            card("Investor interest (volume)", "warn",
-                 ["⚠ Volume data from this source is unreliable (missing/duplicated/near zero) — not used."],
-                 [main["name"]])
-            res["flags"].append(f"{main['name']}: volume unreliable — interest signal skipped")
-        else:
-            L = [f"Last volume {fmt(a['volume_last'], 0)} vs 30-day avg {fmt(a['volume_avg30'], 0)} "
-                 f"({fmt(a['volume_vs_avg_pct'], 0)}%)",
-                 f"{a['up_days_in_row']} up day(s) in a row"]
-            if a["climax"]:
-                L.append("🚩 Buying climax: volume ≥2× average after 3+ up days near the 30-day high — Red flag. Sell or take profit.")
-                res["flags"].append("🚩 Buying climax detected")
-            card("Investor interest (volume)", "ok", L, [main["name"]])
-            vv = a["volume_vs_avg_pct"]; dd = a["day_change_pct"] or 0
-            sig("Investor interest", (1 if dd > 0 else -1) if vv is not None and vv > 10 else 0,
-                f"Volume {fmt(vv, 0)}% vs average on a {'rising' if dd > 0 else 'falling'} day")
-            liq = "Normal"
-            if vv is not None and vv < -50:
-                liq = "Thin — avoid trading today"
-            if vv is not None and vv > 100 and abs(dd) > 2 * (a["normal_daily_move_pct"] or 99):
-                liq = "Stressed — avoid trading today"
-            card("Liquidity", "ok", [f"Market condition: {liq}", "Bid/ask spread: not in this source (chart data only)"],
-                 [main["name"]])
-    elif t in ("exchange", "stock", "crypto"):
-        card("Price & trading status", "fail", ["❌ No price data — the price source cannot be accessed."], [])
-    # ---------------- marketplace / property
-    if t in ("marketplace", "property"):
-        lst = [s for s in get("Selling price") if s["data"] and "median" in s["data"]]
-        if lst:
-            L = []
-            for s in lst:
-                d = s["data"]
-                L.append(f"{s['name']}: {d['count']} prices found · lowest {d['currency']} {fmt(d['min'], 0)} · "
-                         f"median {d['currency']} {fmt(d['median'], 0)} · highest {d['currency']} {fmt(d['max'], 0)}")
-            L.append("Note: prices are read from the listing pages for your search term; ads may include accessories or unrelated items.")
-            card("Price & trading status (listings)", "ok", L, [s["name"] for s in lst])
-            hist = pkg.get("history") or []
-            prev = [h for h in hist[:-1] if h.get("listings")]
-            if prev:
-                p = prev[-1]["listings"]; c = hist[-1]["listings"]; L = []
-                for k, v in c.items():
-                    if k in p:
-                        dc = pct(v["count"], p[k]["count"]); dm = pct(v["median"], p[k]["median"])
-                        L.append(f"{k}: listings {p[k]['count']} → {v['count']} ({fmt(dc, 0)}%) · "
-                                 f"median price {fmt(dm, 1)}% since {prev[-1]['at'][:10]}")
-                        sig("Listing price trend", vote(dm, 2, -2), f"{k} median {fmt(dm, 1)}%")
-                        sig("Supply (listings)", vote(-dc if dc is not None else None, 10, -10),
-                            f"{k} listings {fmt(dc, 0)}% (more listings = more supply)")
-                card("Investor interest / supply (vs previous run)", "ok", L or ["No comparable earlier run."],
-                     list(c.keys()))
-            else:
-                card("Investor interest / supply (vs previous run)", "warn",
-                     ["First run for this term — trend appears from the next run (history saved on your PC)."], [])
-            tot = sum(s["data"]["count"] for s in lst)
-            card("Liquidity", "ok", [f"{tot} prices found across sources → "
-                                     + ("easy to buy/sell (many listings)" if tot >= 40 else "moderate" if tot >= 10 else "thin — few listings")],
-                 [s["name"] for s in lst])
-        else:
-            card("Price & trading status (listings)", "fail",
-                 ["❌ No listing prices — every marketplace source for this item cannot be accessed or returned no prices."],
-                 [])
-    # ---------------- demand / industry
-    ind = get("Industry data")
-    if ind:
-        L = []
-        for s in ind:
-            rows = s["data"]["rows"]
-            if len(rows) >= 13:
-                ch = pct(rows[-1]["value"], rows[-13]["value"])
-                L.append(f"{s['name']}: {rows[-1]['value']:,.2f} ({rows[-1]['date']}) · {fmt(ch, 1)}% vs 12 obs. ago")
-                sig("Industry price index", vote(ch, 2, -2), f"{s['name'].split(' - ')[0]} {fmt(ch, 1)}% y/y")
-            else:
-                L.append(f"{s['name']}: {rows[-1]['value']:,.2f} ({rows[-1]['date']})")
-        card("Demand / industry data", "ok", L, [s["name"] for s in ind])
-    # ---------------- drivers
-    drv = get("Price drivers")
-    if drv:
-        L = []
-        for s in drv:
-            a = series_analysis(s["data"]["rows"], s["data"].get("currency"))
-            L.append(f"{s['name']}: {fmt(a['last_close'])} · week {fmt(a['week_change_pct'])}% · month {fmt(a['month_change_pct'])}%")
-        card("Price drivers", "ok", L, [s["name"] for s in drv])
-    # ---------------- fund bets
-    cf = next((s for s in get("Demand signals") if s["name"].startswith("CFTC")), None)
-    if cf:
-        r = cf["data"]["rows"]; L = []
-        a, b = r[0], (r[1] if len(r) > 1 else None)
-        hi = "up" if a["up_bets"] >= a["down_bets"] else "down"
-        L.append(f"Contracts held by funds betting the price goes UP: {fmt(a['up_bets'], 0)}" + ("  ◀ higher" if hi == "up" else ""))
-        L.append(f"Contracts held by funds betting the price goes DOWN: {fmt(a['down_bets'], 0)}" + ("  ◀ higher" if hi == "down" else ""))
-        if b:
-            wc = a["net"] - b["net"]
-            L.append(f"More up-bets than down-bets: {fmt(a['net'], 0)} · change this week: {fmt(wc, 0)} (as of {a['date']})")
-            sig("Fund bets", 1 if wc > 0 else -1 if wc < 0 else 0, f"Net up-bets changed {fmt(wc, 0)} this week")
-        L.append("Who: big investment funds (CFTC does not name them). Why: to profit from price moves.")
-        card("Fund bets", "ok", L, [cf["name"]])
-    elif t == "exchange":
-        card("Fund bets", "warn", ["Not available for this item (no CFTC market or source cannot be accessed)."], [])
-    # ---------------- crypto mood
-    fg = next((s for s in get("Demand signals") if s["name"].startswith("Crypto Fear")), None)
-    if fg:
-        r = fg["data"]["rows"]
-        card("Crypto mood", "ok", [f"Fear & Greed: {r[0]['value']} = {r[0]['label']} ({r[0]['date']})",
-                                   f"7 days ago: {r[min(7, len(r) - 1)]['value']}"], [fg["name"]])
-    # ---------------- search + news
-    tr = next((s for s in get("Demand signals") if s["name"].startswith("Google Trends")), None)
+    main = next((s for s in ok("Selling price") if s["data"] and "rows" in s["data"]), None)
+    lst = [s for s in ok("Selling price") if s["data"] and "median" in s["data"]]
+    nw = next((s for s in ok("Demand signals") if s["name"].startswith("News")), None)
+    tr = next((s for s in ok("Demand signals") if s["name"].startswith("Google Trends")), None)
+    news = []
+    if nw:
+        pool = nw["data"]["matched"] or nw["data"]["latest"]
+        for x in pool[:6]:
+            news.append({**x, "tag": tag_headline(x["title"]), "related": bool(nw["data"]["matched"])})
+    trends = None
     if tr:
         r = tr["data"]["rows"]
-        last4 = statistics.mean(x["value"] for x in r[-4:]); prev = statistics.mean(x["value"] for x in r[:-4] or r)
+        last4 = statistics.mean(x["value"] for x in r[-4:]); prev = statistics.mean(x["value"] for x in (r[:-4] or r))
         ch = pct(last4, prev)
-        card("Search interest (UAE)", "ok", [f"Last 4 weeks avg {fmt(last4, 0)} vs earlier {fmt(prev, 0)} ({fmt(ch, 0)}%)"],
-             [tr["name"]])
-        sig("Search interest", vote(ch, 15, -15), f"Searches {fmt(ch, 0)}%")
-    nw = next((s for s in get("Demand signals") if s["name"].startswith("News")), None)
-    if nw:
-        m = nw["data"]["matched"]
-        L = [f"{len(m)} headline(s) mention '{pkg.get('term')}'"]
-        for x in (m or nw["data"]["latest"])[:5]:
-            L.append(f"{'' if m else '[context] '}{x['feed']}: {x['title']}" + (f" — {x['date'][:16]}" if x['date'] else ""))
-        card("News headlines", "ok", L, [nw["name"]])
-    # ---------------- failed sources
-    for s in failed:
-        res["flags"].append(f"❌ {s['name']}: {s['error']}")
-    # ---------------- answer to requirement (signal summary, no forecast)
-    tot = sum(x["vote"] for x in res["signals"]); n = len(res["signals"])
-    if n == 0:
-        lean = "Not enough data to analyse"
+        trends = {"rows": r[-26:], "change_pct": ch}
+        vote_add("Search interest", vote(ch, 15, -15), f"UAE searches {fmt(ch, 0)}% (last 4 weeks vs before)")
+
+    # ================= exchange / stock / crypto =================
+    if t in ("exchange", "stock", "crypto") and main:
+        d = main["data"]; rows = d["rows"]; a = series_analysis(rows, d.get("currency"))
+        cur = d.get("currency") or ""
+        metal = d["ticker"] in METALS
+        fx = AED_PER_USD if cur == "USD" else (1.0 if cur == "AED" else None)
+        per = (1 / G_PER_OZ) if metal else 1.0
+        unit = "per gram" if metal else ("per unit" if t != "stock" else "per share")
+        last10 = rows[-10:]
+        # SA1
+        vol_ok = not a["volume_broken"]
+        vv = a["volume_vs_avg_pct"]; dd = a["day_change_pct"] or 0
+        sa1 = {"mode": "volume", "source": main["name"], "url": main["url"], "volume_ok": vol_ok,
+               "days": [{"d": r["date"], "v": r["volume"] or 0, "up": r["close"] >= r["open"]} for r in last10],
+               "avg30": a["volume_avg30"], "last": a["volume_last"], "vs_avg_pct": vv,
+               "climax": a["climax"], "up_days": a["up_days_in_row"], "news": news, "trends": trends}
+        if vol_ok:
+            v = (1 if dd > 0 else -1) if (vv is not None and vv > 10) else 0
+            sa1["vote"] = v
+            vote_add("Investor interest", v, f"Volume {fmt(vv, 0)}% vs 30-day avg on a {'rising' if dd > 0 else 'falling'} day")
+            sa1["conclusion"] = (f"Last volume {fmt(a['volume_last'], 0)} is {fmt(abs(vv), 0)}% {'above' if vv >= 0 else 'below'} "
+                                 f"the 30-day average → attention is {'above normal' if vv > 10 else 'below normal' if vv < -10 else 'normal'}.")
+        else:
+            sa1["vote"] = 0
+            sa1["conclusion"] = "Volume from this source is unreliable (missing, repeated or near zero) — not used."
+            res["notes"].append(f"{main['name']}: volume unreliable — interest signal skipped.")
+        # SA2
+        prev = rows[-2] if len(rows) > 1 else None
+        last = rows[-1]
+        diff = (last["close"] - prev["close"]) if prev else None
+        day = None
+        if diff is not None:
+            if fx:
+                amt = abs(diff) * fx * per
+                day = (f"On {last['date']}, {d['name']} ended the day AED {amt:,.2f} {unit} "
+                       f"{'more expensive' if diff >= 0 else 'cheaper'} than at the previous close.")
+            else:
+                day = (f"On {last['date']}, {d['name']} ended the day {abs(diff):,.2f} {cur} "
+                       f"{'higher' if diff >= 0 else 'lower'} than at the previous close.")
+        liq = "Normal · safe to trade"
+        if vol_ok and vv is not None and vv < -50:
+            liq = "Thin · avoid trading today"
+        if vol_ok and vv is not None and vv > 100 and abs(dd) > 2 * (a["normal_daily_move_pct"] or 99):
+            liq = "Stressed · avoid trading today"
+        res["sa2"] = {"mode": "candles", "source": main["name"], "url": main["url"],
+                      "candles": [{"d": r["date"], "o": r["open"], "h": r["high"], "l": r["low"], "c": r["close"]} for r in last10],
+                      "close": last["close"], "currency": cur,
+                      "close_aed": (last["close"] * fx * per) if fx else None, "unit": unit,
+                      "day_text": day, "day_pct": a["day_change_pct"], "week_pct": a["week_change_pct"],
+                      "month_pct": a["month_change_pct"], "range30": a["range30"],
+                      "normal_move_pct": a["normal_daily_move_pct"], "condition": liq,
+                      "bidask": None}
+        res["notes"].append("Bid/ask not available from the chart source — shown as close price only.")
+        vote_add("5-day trend", vote(a["week_change_pct"], 1, -1), f"Week change {fmt(a['week_change_pct'])}%")
+        res["sa1"] = sa1
+        # SA8: close vs intraday range
+        res["sa8"] = {"mode": "range", "source": main["name"],
+                      "days": [{"d": r["date"], "c": r["close"], "h": r["high"], "l": r["low"],
+                                "range_pct": (r["high"] - r["low"]) / r["close"] * 100 if r["close"] else None}
+                               for r in rows[-7:]],
+                      "normal_move_pct": a["normal_daily_move_pct"]}
+    elif t in ("exchange", "stock", "crypto"):
+        res["sa1"] = {"mode": "none", "news": news, "trends": trends,
+                      "conclusion": "No price/volume data — the price source cannot be accessed."}
+        res["sa2"] = {"mode": "none", "text": "❌ No price data — the price source cannot be accessed."}
+
+    # ================= marketplace / property =================
+    if t in ("marketplace", "property"):
+        hist = pkg.get("history") or []
+        if lst:
+            tot = sum(s["data"]["count"] for s in lst)
+            res["sa2"] = {"mode": "spread", "condition":
+                          ("Many listings · easy to buy or sell" if tot >= 40 else "Moderate listings" if tot >= 10 else "Few listings · harder to trade"),
+                          "sources": [{"name": s["name"], "url": s["url"], **{k: s["data"][k] for k in ("count", "min", "median", "max", "currency")}}
+                                      for s in lst]}
+            res["sa8"] = {"mode": "medians", "sources": res["sa2"]["sources"]}
+            runs = [h for h in hist if h.get("listings")]
+            sa1 = {"mode": "listings", "news": news, "trends": trends,
+                   "runs": [{"at": h["at"], "count": sum(v["count"] for v in h["listings"].values()),
+                             "median": statistics.median([v["median"] for v in h["listings"].values()])} for h in runs[-10:]]}
+            if len(runs) >= 2:
+                p, c = sa1["runs"][-2], sa1["runs"][-1]
+                dc = pct(c["count"], p["count"]); dm = pct(c["median"], p["median"])
+                sa1["conclusion"] = (f"Listings {p['count']} → {c['count']} ({fmt(dc, 0)}%) and median price {fmt(dm, 1)}% "
+                                     f"since the previous run ({p['at'][:16]}).")
+                vote_add("Listing price trend", vote(dm, 2, -2), f"Median listing price {fmt(dm, 1)}%")
+                vote_add("Supply (listings)", vote(-dc if dc is not None else None, 10, -10), f"Listings {fmt(dc, 0)}%")
+            else:
+                sa1["conclusion"] = "First run for this term — the listing trend appears from the next run."
+            res["sa1"] = sa1
+        else:
+            res["sa1"] = {"mode": "none", "news": news, "trends": trends,
+                          "conclusion": "No listing data — marketplace sources cannot be accessed."}
+            res["sa2"] = {"mode": "none", "text": "❌ No listing prices — every marketplace source cannot be accessed or returned no prices."}
+
+    # ================= SA3 demand / industry + drivers =================
+    fred = []
+    for s in ok("Industry data"):
+        rows = s["data"]["rows"]
+        ch = pct(rows[-1]["value"], rows[-13]["value"]) if len(rows) >= 13 else None
+        fred.append({"name": s["name"], "url": s["url"], "rows": rows[-24:], "chg12": ch})
+        if ch is not None:
+            vote_add("Industry price index", vote(ch, 2, -2), f"{s['name'].split(' - ')[0]} {fmt(ch, 1)}% vs 12 obs. ago")
+    drivers = []
+    for s in ok("Price drivers"):
+        a2 = series_analysis(s["data"]["rows"], s["data"].get("currency"))
+        drivers.append({"name": s["name"], "url": s["url"], "last": a2["last_close"],
+                        "week": a2["week_change_pct"], "month": a2["month_change_pct"],
+                        "rows": [{"d": r["date"], "c": r["close"]} for r in s["data"]["rows"][-30:]]})
+    res["sa3"] = {"fred": fred, "drivers": drivers}
+
+    # ================= SA5 fund bets =================
+    cf = next((s for s in ok("Demand signals") if s["name"].startswith("CFTC")), None)
+    if cf:
+        r = cf["data"]["rows"]; a0 = r[0]; b0 = r[1] if len(r) > 1 else None
+        wc = (a0["net"] - b0["net"]) if b0 else None
+        res["sa5"] = {"applicable": True, "market": cf["data"]["market"], "date": a0["date"],
+                      "up": a0["up_bets"], "down": a0["down_bets"], "net": a0["net"], "week_change": wc,
+                      "history": [{"d": x["date"], "net": x["net"]} for x in reversed(r)],
+                      "vote": (1 if wc and wc > 0 else -1 if wc and wc < 0 else 0)}
+        if wc is not None:
+            vote_add("Fund bets", res["sa5"]["vote"], f"Up-bets minus down-bets changed {fmt(wc, 0)} this week")
     else:
-        lean = "Leaning UP" if tot >= 2 else "Leaning DOWN" if tot <= -2 else "Mixed / no clear direction"
-    rq = (requirement or "").lower()
-    if n == 0:
-        ans = "Cannot answer yet — no source returned usable data. See the flags below."
-    elif any(w in rq for w in ("buy", "purchase", "invest")):
-        ans = {"Leaning UP": "Signals favour buying sooner rather than later.",
-               "Leaning DOWN": "Signals favour waiting — prices may soften.",
-               }.get(lean, "No clear edge — buying now or later carries similar risk on current data.")
-    elif any(w in rq for w in ("sell", "exit", "profit")):
-        ans = {"Leaning UP": "Signals favour holding — the trend still points up.",
-               "Leaning DOWN": "Signals favour selling sooner rather than later.",
-               }.get(lean, "No clear edge for selling now vs later.")
-    else:
-        ans = "Direction summary of the signals below."
-    res["answer"] = {"lean": lean, "net_vote": tot, "signals_counted": n, "text": ans,
-                     "note": "Signal summary from Agent 2 only. The AED forecast is Agent 6's job after Agent 4 verifies."}
+        why = ("Not applicable — no futures market for this item." if t in ("marketplace", "property", "stock")
+               else "Fund bets not available — no CFTC market or the source cannot be accessed.")
+        res["sa5"] = {"applicable": False, "text": why}
+
+    fg = next((s for s in ok("Demand signals") if s["name"].startswith("Crypto Fear")), None)
+    if fg:
+        res["sa1"] = res["sa1"] or {}
+        res["sa1"]["fng"] = fg["data"]["rows"][:30]
+
+    # ================= notes for Agent 4 =================
+    for s in srcs:
+        if not s["ok"]:
+            res["notes"].append(f"❌ {s['name']}: {s['error']}")
+    for n_ in pkg.get("notes", []):
+        res["notes"].append("ℹ " + n_)
+    tot = sum(x["vote"] for x in res["votes"])
+    res["vote_total"] = tot
     return res
 
 # ---------------------------------------------------------------- web server
@@ -687,7 +700,7 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         try:
             body = json.loads(self.rfile.read(n) or b"{}")
-            pkg, req = body["package"], body.get("requirement", "")
+            pkg, req = body["package"], body.get("requirement")
         except Exception:
             return self._send(400, json.dumps({"error": "Send Agent 1's package first"}))
         try:
